@@ -1,0 +1,163 @@
+import io
+import time
+from contextlib import asynccontextmanager
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from PIL import Image
+from app.config import settings
+from app.database import fetch_recent_logs, init_db, log_analysis
+from app.inference import engine
+from app.security import enforce_access_controls
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".avi"}
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    engine.load_models()
+    yield
+
+
+app = FastAPI(title="Multimodal Misinformation & Deepfake API", version="1.0.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "ok",
+        "device": str(engine.device),
+        "models_loaded": {
+            "vision": engine.vision_model is not None,
+            "text": engine.text_model is not None,
+            "clip": engine.clip_model is not None,
+        },
+        "security": {
+            "ip_whitelist_enabled": settings.enable_ip_whitelist,
+            "rate_limit_enabled": settings.enable_rate_limit,
+        },
+    }
+
+
+@app.get("/api/history")
+async def get_history(limit: int = 20, _: str = Depends(enforce_access_controls)):
+    return {"items": fetch_recent_logs(min(max(limit, 1), 100))}
+
+
+@app.post("/api/analyze")
+async def analyze_content(
+    file: UploadFile | None = File(default=None),
+    text: str | None = Form(default=None),
+    client_ip: str = Depends(enforce_access_controls),
+):
+    start_time = time.perf_counter()
+    clean_text = text.strip() if text and text.strip() else None
+
+    if file is None and clean_text is None:
+        raise HTTPException(status_code=400, detail="Provide at least a file (image/video) or text.")
+
+    visual_prob: float | None = None
+    text_prob: float | None = None
+    mismatch_prob: float | None = None
+    heatmap_b64: str | None = None
+    frame_timeline: list[float] | None = None
+    key_image: Image.Image | None = None
+    file_kind: str | None = None
+
+    if file is not None:
+        raw_bytes = await file.read()
+        if len(raw_bytes) > settings.max_upload_mb * 1024 * 1024:
+            raise HTTPException(status_code=413, detail=f"File exceeds {settings.max_upload_mb}MB limit.")
+
+        filename = (file.filename or "").lower()
+        ext = "." + filename.rsplit(".", 1)[-1] if "." in filename else ""
+
+        if ext in IMAGE_EXTS or (file.content_type or "").startswith("image/"):
+            file_kind = "image"
+            key_image = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+            visual_prob, heatmap_b64 = engine.score_image(key_image, generate_cam=True)
+        elif ext in VIDEO_EXTS or (file.content_type or "").startswith("video/"):
+            file_kind = "video"
+            visual_prob, frame_timeline, heatmap_b64 = engine.score_video(raw_bytes)
+        else:
+            raise HTTPException(status_code=415, detail="Unsupported file format. Use JPG, PNG, WEBP, or MP4.")
+
+    if clean_text is not None:
+        text_prob = engine.score_text(clean_text)
+
+    if key_image is not None and clean_text is not None:
+        mismatch_prob = engine.score_mismatch(key_image, clean_text)
+
+    if file_kind and clean_text:
+        media_type = "multimodal"
+    elif file_kind:
+        media_type = file_kind
+    else:
+        media_type = "text"
+
+    weighted_signals = []
+    if visual_prob is not None:
+        weighted_signals.append((visual_prob, 0.45))
+    if text_prob is not None:
+        weighted_signals.append((text_prob, 0.35))
+    if mismatch_prob is not None:
+        weighted_signals.append((mismatch_prob, 0.20))
+
+    total_w = sum(w for _, w in weighted_signals)
+    fake_risk = sum(val * w for val, w in weighted_signals) / total_w
+    authenticity_score = int(round((1.0 - fake_risk) * 100))
+
+    if authenticity_score >= 70:
+        overall_verdict = "Authentic"
+    elif authenticity_score >= 40:
+        overall_verdict = "Suspicious"
+    else:
+        overall_verdict = "Likely Manipulated"
+
+    flags: list[str] = []
+    if visual_prob is not None and visual_prob >= 0.65:
+        flags.append(
+            "Temporal face-manipulation artifacts across video frames"
+            if file_kind == "video"
+            else "Synthetic generation or visual manipulation artifacts detected"
+        )
+    if text_prob is not None and text_prob >= 0.65:
+        flags.append("High linguistic misinformation probability in text")
+    if mismatch_prob is not None and mismatch_prob >= 0.60:
+        flags.append("Out-of-context media: visual content diverges from accompanying claim")
+
+    breakdown = {
+        "visual_deepfake_prob": visual_prob,
+        "text_misinfo_prob": text_prob,
+        "image_text_mismatch": mismatch_prob,
+    }
+    latency_ms = int((time.perf_counter() - start_time) * 1000)
+
+    log_analysis(
+        client_ip=client_ip,
+        media_type=media_type,
+        overall_verdict=overall_verdict,
+        authenticity_score=authenticity_score,
+        breakdown=breakdown,
+        flags=flags,
+        latency_ms=latency_ms,
+    )
+
+    return {
+        "media_type": media_type,
+        "overall_verdict": overall_verdict,
+        "authenticity_score": authenticity_score,
+        "breakdown": breakdown,
+        "flags": flags,
+        "heatmap_base64": heatmap_b64,
+        "frame_timeline": frame_timeline,
+    }
