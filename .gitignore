@@ -1,0 +1,24 @@
+# Virtual environments & caches
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Datasets (NEVER commit)
+data/
+raw_data/
+*.csv
+*.zip
+
+# Trained model weights (NEVER commit)
+weights/
+*.pth
+*.pt
+*.safetensors
+*.bin
+*.onnx
+
+# Local DB & env
+*.db
+*.sqlite3
+.env
