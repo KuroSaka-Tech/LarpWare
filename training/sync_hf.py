@@ -43,7 +43,8 @@ def upload_vision(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     api = HfApi(token=token)
-    api.create_repo(repo_id=repo_id, repo_type="model", private=not args.public, exist_ok=True)
+    if not api.repo_exists(repo_id=repo_id, repo_type="model"):
+        api.create_repo(repo_id=repo_id, repo_type="model", private=not args.public, exist_ok=True)
 
     size_mb = weights_path.stat().st_size / (1024 * 1024)
     print(f"[UPLOAD] {weights_path.name} ({size_mb:.1f} MB) -> {repo_id}")
@@ -95,7 +96,8 @@ def upload_text(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     api = HfApi(token=token)
-    api.create_repo(repo_id=repo_id, repo_type="model", private=not args.public, exist_ok=True)
+    if not api.repo_exists(repo_id=repo_id, repo_type="model"):
+        api.create_repo(repo_id=repo_id, repo_type="model", private=not args.public, exist_ok=True)
 
     print(f"[UPLOAD] {folder.as_posix()} -> {repo_id}/text_distilbert")
     api.upload_folder(
