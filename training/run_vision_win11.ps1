@@ -1,18 +1,22 @@
 param(
     [ValidateSet("setup", "download", "train", "upload")]
     [string]$Mode = "setup",
-    [string]$PeilwangReal = "",
-    [string]$PeilwangFake = "",
-    [string]$FacesReal = "",
-    [string]$FacesFake = "",
-    [string]$CifakeReal = "",
-    [string]$CifakeFake = "",
-    [int]$PeilwangTrain = 4500,
-    [int]$PeilwangVal = 900,
-    [int]$FacesTrain = 3500,
-    [int]$FacesVal = 700,
-    [int]$CifakeTrain = 1500,
-    [int]$CifakeVal = 400,
+    [string]$FacesTrainReal = "raw_data/dl_faces140k/real_vs_fake/real-vs-fake/train/real",
+    [string]$FacesTrainFake = "raw_data/dl_faces140k/real_vs_fake/real-vs-fake/train/fake",
+    [string]$FacesValReal   = "raw_data/dl_faces140k/real_vs_fake/real-vs-fake/valid/real",
+    [string]$FacesValFake   = "raw_data/dl_faces140k/real_vs_fake/real-vs-fake/valid/fake",
+    [string]$FacesTestReal  = "raw_data/dl_faces140k/real_vs_fake/real-vs-fake/test/real",
+    [string]$FacesTestFake  = "raw_data/dl_faces140k/real_vs_fake/real-vs-fake/test/fake",
+    [string]$CifakeTrainReal = "raw_data/dl_cifake/train/REAL",
+    [string]$CifakeTrainFake = "raw_data/dl_cifake/train/FAKE",
+    [string]$CifakeTestReal  = "raw_data/dl_cifake/test/REAL",
+    [string]$CifakeTestFake  = "raw_data/dl_cifake/test/FAKE",
+    [int]$FacesTrain = 6000,
+    [int]$FacesVal = 1200,
+    [int]$FacesTest = 1200,
+    [int]$CifakeTrain = 2500,
+    [int]$CifakeVal = 500,
+    [int]$CifakeTest = 500,
     [int]$Epochs = 6,
     [int]$BatchSize = 32,
     [int]$NumWorkers = 2,
@@ -52,7 +56,7 @@ try {
             & $VenvPy -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
         } "PyTorch CUDA install failed"
         Invoke-Checked { & $VenvPy -m pip install -r requirements.txt } "requirements.txt install failed"
-        Invoke-Checked { & $VenvPy -m pip install --upgrade kaggle huggingface_hub } "kaggle/huggingface_hub install failed"
+        Invoke-Checked { & $VenvPy -m pip install --upgrade six kaggle huggingface_hub } "six/kaggle/huggingface_hub install failed"
 
         if (-not (Test-Path ".env") -and (Test-Path ".env.example")) {
             Copy-Item ".env.example" ".env"
@@ -78,21 +82,22 @@ try {
     }
 
     if ($Mode -eq "train") {
-        $required = @{
-            PeilwangReal = $PeilwangReal
-            PeilwangFake = $PeilwangFake
-            FacesReal    = $FacesReal
-            FacesFake    = $FacesFake
+        $required = [ordered]@{
+            FacesTrainReal = $FacesTrainReal
+            FacesTrainFake = $FacesTrainFake
+            FacesValReal   = $FacesValReal
+            FacesValFake   = $FacesValFake
+            FacesTestReal  = $FacesTestReal
+            FacesTestFake  = $FacesTestFake
         }
         if (-not $SkipCifake) {
-            $required["CifakeReal"] = $CifakeReal
-            $required["CifakeFake"] = $CifakeFake
+            $required["CifakeTrainReal"] = $CifakeTrainReal
+            $required["CifakeTrainFake"] = $CifakeTrainFake
+            $required["CifakeTestReal"]  = $CifakeTestReal
+            $required["CifakeTestFake"]  = $CifakeTestFake
         }
 
         foreach ($item in $required.GetEnumerator()) {
-            if ([string]::IsNullOrWhiteSpace($item.Value)) {
-                throw "Missing -$($item.Key). Check raw_data\inspect_report.txt first."
-            }
             if (-not (Test-Path $item.Value)) {
                 throw "Path not found for -$($item.Key): $($item.Value)"
             }
@@ -100,11 +105,16 @@ try {
 
         $prepArgs = @(
             "training/prepare_vision.py", "--clean",
-            "--source", "peilwang,$PeilwangReal,$PeilwangFake,$PeilwangTrain,$PeilwangVal",
-            "--source", "faces140k,$FacesReal,$FacesFake,$FacesTrain,$FacesVal"
+            "--split-source", "train,faces140k,$FacesTrainReal,$FacesTrainFake,$FacesTrain",
+            "--split-source", "val,faces140k,$FacesValReal,$FacesValFake,$FacesVal",
+            "--split-source", "test,faces140k,$FacesTestReal,$FacesTestFake,$FacesTest"
         )
         if (-not $SkipCifake) {
-            $prepArgs += @("--source", "cifake,$CifakeReal,$CifakeFake,$CifakeTrain,$CifakeVal")
+            $prepArgs += @(
+                "--split-source", "train,cifake,$CifakeTrainReal,$CifakeTrainFake,$CifakeTrain",
+                "--split-source", "val,cifake,$CifakeTrainReal,$CifakeTrainFake,$CifakeVal",
+                "--split-source", "test,cifake,$CifakeTestReal,$CifakeTestFake,$CifakeTest"
+            )
         }
 
         Invoke-Checked { & $VenvPy @prepArgs } "prepare_vision.py failed"
