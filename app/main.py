@@ -149,7 +149,7 @@ async def analyze_content(
             else "Synthetic generation or visual manipulation artifacts detected"
         )
     if text_prob is not None and text_prob >= 0.65:
-        flags.append("High linguistic misinformation probability in text")
+        flags.append("High probability of AI-generated text detected")
     if mismatch_prob is not None and mismatch_prob >= 0.60:
         flags.append("Out-of-context media: visual content diverges from accompanying claim")
 
