@@ -1,5 +1,6 @@
 import base64
 import os
+import re
 import tempfile
 import cv2
 import numpy as np
@@ -8,6 +9,8 @@ import torch
 from PIL import Image
 from torchvision import transforms
 from transformers import (
+    AutoImageProcessor,
+    AutoModelForImageClassification,
     AutoModelForSequenceClassification,
     AutoTokenizer,
     CLIPModel,
@@ -15,12 +18,42 @@ from transformers import (
 )
 from app.config import settings
 
+FAKE_WORDS = {"fake", "ai", "artificial", "generated", "synthetic", "deepfake", "spoof", "aigc", "manipulated"}
+REAL_WORDS = {"real", "human", "natural", "authentic", "camera", "genuine", "hum"}
+
+
+def _resolve_fake_ids(id2label: dict) -> list[int]:
+    normalized = {int(k): str(v).lower() for k, v in id2label.items()}
+    tokens = {i: set(re.split(r"[^a-z0-9]+", lbl)) for i, lbl in normalized.items()}
+    fake_ids = [i for i, t in tokens.items() if (t & FAKE_WORDS) and not (t & {"not", "non"})]
+    real_ids = [i for i, t in tokens.items() if t & REAL_WORDS]
+    if not fake_ids and real_ids and len(normalized) == 2:
+        fake_ids = [i for i in normalized if i not in real_ids]
+    if not fake_ids:
+        raise ValueError(f"Cannot resolve fake class index from id2label={normalized}")
+    return sorted(fake_ids)
+
+
+def _encode_overlay(orig_bgr: np.ndarray, heat_map: np.ndarray) -> str | None:
+    h, w = orig_bgr.shape[:2]
+    if max(h, w) > 768:
+        scale = 768.0 / max(h, w)
+        orig_bgr = cv2.resize(orig_bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    cam_resized = cv2.resize(np.asarray(heat_map, dtype=np.float32), (orig_bgr.shape[1], orig_bgr.shape[0]))
+    heatmap = cv2.applyColorMap(np.uint8(255 * np.clip(cam_resized, 0.0, 1.0)), cv2.COLORMAP_JET)
+    overlay = cv2.addWeighted(orig_bgr, 0.58, heatmap, 0.42, 0)
+    ok, buf = cv2.imencode(".jpg", overlay, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    return base64.b64encode(buf.tobytes()).decode("utf-8") if ok else None
+
 
 class MultimodalEngine:
     def __init__(self) -> None:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.vision_backend: str | None = None
         self.vision_model = None
+        self.vision_processor = None
         self.vision_tf = None
+        self.vision_fake_ids: list[int] = [0]
         self.fake_idx = 0
 
         self.text_model = None
@@ -30,7 +63,21 @@ class MultimodalEngine:
         self.clip_processor = None
 
     def load_models(self) -> None:
-        if os.path.isfile(settings.vision_weights_path):
+        hf_vision_dir = os.getenv("VISION_HF_DIR") or os.path.join(
+            os.path.dirname(settings.vision_weights_path), "vision_hf"
+        )
+        if os.path.isfile(os.path.join(hf_vision_dir, "config.json")):
+            self.vision_processor = AutoImageProcessor.from_pretrained(hf_vision_dir, local_files_only=True)
+            self.vision_model = AutoModelForImageClassification.from_pretrained(
+                hf_vision_dir, local_files_only=True
+            ).to(self.device).eval()
+            self.vision_fake_ids = _resolve_fake_ids(self.vision_model.config.id2label)
+            self.vision_backend = "hf"
+            print(
+                f"[Engine] Loaded HF vision detector from {hf_vision_dir} "
+                f"(id2label={self.vision_model.config.id2label}, fake_ids={self.vision_fake_ids})"
+            )
+        elif os.path.isfile(settings.vision_weights_path):
             ckpt = torch.load(settings.vision_weights_path, map_location=self.device, weights_only=True)
             model_name = ckpt.get("model_name", "convnext_tiny")
             img_size = ckpt.get("img_size", 224)
@@ -45,9 +92,10 @@ class MultimodalEngine:
                 transforms.ToTensor(),
                 transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
             ])
+            self.vision_backend = "timm"
             print(f"[Engine] Loaded vision weights from {settings.vision_weights_path}")
         else:
-            print(f"[Engine] Warning: {settings.vision_weights_path} not found. Vision in fallback mode.")
+            print(f"[Engine] Warning: no vision weights found at {hf_vision_dir} or {settings.vision_weights_path}.")
 
         if os.path.isdir(settings.text_weights_dir) and os.listdir(settings.text_weights_dir):
             self.text_tokenizer = AutoTokenizer.from_pretrained(settings.text_weights_dir)
@@ -63,44 +111,84 @@ class MultimodalEngine:
         print(f"[Engine] Loaded CLIP ({settings.clip_model_name}) on {self.device}")
 
     def score_image(self, image: Image.Image, generate_cam: bool = True) -> tuple[float, str | None]:
-        if self.vision_model is None or self.vision_tf is None:
+        if self.vision_model is None:
             return 0.5, None
 
         rgb = image.convert("RGB")
-        tensor = self.vision_tf(rgb).unsqueeze(0).to(self.device)
 
-        if not generate_cam:
-            with torch.no_grad():
-                probs = torch.softmax(self.vision_model(tensor), dim=-1)
-            return round(float(probs[0, self.fake_idx].item()), 4), None
+        if self.vision_backend == "hf" and self.vision_processor is not None:
+            inp = self.vision_processor(images=rgb, return_tensors="pt")
+            inputs = {k: v.to(self.device) for k, v in inp.items() if hasattr(v, "to")}
 
-        activations, gradients = [], []
-        target_layer = self.vision_model.stages[-1]
-        h_fwd = target_layer.register_forward_hook(lambda _, __, out: activations.append(out.detach()))
-        h_bwd = target_layer.register_full_backward_hook(lambda _, __, grad: gradients.append(grad[0].detach()))
+            if not generate_cam or "pixel_values" not in inputs:
+                with torch.no_grad():
+                    logits = self.vision_model(**inputs).logits[0]
+                    if logits.numel() == 1:
+                        fake_prob = float(torch.sigmoid(logits[0]).item())
+                    else:
+                        probs = torch.softmax(logits, dim=-1)
+                        fake_prob = float(sum(probs[i].item() for i in self.vision_fake_ids))
+                return round(fake_prob, 4), None
 
-        try:
-            self.vision_model.zero_grad(set_to_none=True)
-            logits = self.vision_model(tensor)
-            probs = torch.softmax(logits, dim=-1)
-            fake_prob = float(probs[0, self.fake_idx].item())
-            logits[0, self.fake_idx].backward()
+            pixel_values = inputs["pixel_values"].detach().requires_grad_(True)
+            model_inputs = {**inputs, "pixel_values": pixel_values}
+            cam_b64: str | None = None
+            try:
+                self.vision_model.zero_grad(set_to_none=True)
+                logits = self.vision_model(**model_inputs).logits[0]
+                if logits.numel() == 1:
+                    fake_prob = float(torch.sigmoid(logits[0]).item())
+                    target = logits[0]
+                else:
+                    probs = torch.softmax(logits, dim=-1)
+                    fake_prob = float(sum(probs[i].item() for i in self.vision_fake_ids))
+                    target = torch.stack([logits[i] for i in self.vision_fake_ids]).sum()
 
-            weights = gradients[0].mean(dim=(2, 3), keepdim=True)
-            cam = torch.relu((weights * activations[0]).sum(dim=1)).squeeze().cpu().numpy()
-            cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
+                try:
+                    target.backward()
+                    grad = pixel_values.grad
+                    if grad is not None and grad.ndim == 4 and grad.shape[1] == 3:
+                        sal = grad.detach().float().abs().mean(dim=1)[0].cpu().numpy()
+                        sigma = max(1.5, max(sal.shape) / 32.0)
+                        sal = cv2.GaussianBlur(sal, (0, 0), sigmaX=sigma)
+                        sal = (sal - sal.min()) / (sal.max() - sal.min() + 1e-8)
+                        orig_bgr = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
+                        cam_b64 = _encode_overlay(orig_bgr, sal)
+                except Exception:
+                    cam_b64 = None
 
-            orig_bgr = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
-            cam_resized = cv2.resize(cam, (orig_bgr.shape[1], orig_bgr.shape[0]))
-            heatmap = cv2.applyColorMap(np.uint8(255 * cam_resized), cv2.COLORMAP_JET)
-            overlay = cv2.addWeighted(orig_bgr, 0.58, heatmap, 0.42, 0)
+                return round(fake_prob, 4), cam_b64
+            finally:
+                self.vision_model.zero_grad(set_to_none=True)
 
-            ok, buf = cv2.imencode(".png", overlay)
-            cam_b64 = base64.b64encode(buf.tobytes()).decode("utf-8") if ok else None
-            return round(fake_prob, 4), cam_b64
-        finally:
-            h_fwd.remove()
-            h_bwd.remove()
+        if self.vision_backend == "timm" and self.vision_tf is not None:
+            tensor = self.vision_tf(rgb).unsqueeze(0).to(self.device)
+            if not generate_cam:
+                with torch.no_grad():
+                    probs = torch.softmax(self.vision_model(tensor), dim=-1)
+                return round(float(probs[0, self.fake_idx].item()), 4), None
+
+            activations, gradients = [], []
+            target_layer = self.vision_model.stages[-1]
+            h_fwd = target_layer.register_forward_hook(lambda _, __, out: activations.append(out.detach()))
+            h_bwd = target_layer.register_full_backward_hook(lambda _, __, grad: gradients.append(grad[0].detach()))
+            try:
+                self.vision_model.zero_grad(set_to_none=True)
+                logits = self.vision_model(tensor)
+                probs = torch.softmax(logits, dim=-1)
+                fake_prob = float(probs[0, self.fake_idx].item())
+                logits[0, self.fake_idx].backward()
+
+                weights = gradients[0].mean(dim=(2, 3), keepdim=True)
+                cam = torch.relu((weights * activations[0]).sum(dim=1)).squeeze().cpu().numpy()
+                cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
+                orig_bgr = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
+                return round(fake_prob, 4), _encode_overlay(orig_bgr, cam)
+            finally:
+                h_fwd.remove()
+                h_bwd.remove()
+
+        return 0.5, None
 
     def score_video(self, video_bytes: bytes, num_frames: int = 12) -> tuple[float, list[float], str | None]:
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=True) as tmp:
@@ -136,9 +224,9 @@ class MultimodalEngine:
         agg_prob = round(float(np.mean(top_k)), 4)
         return agg_prob, scores, worst_cam
 
-    def score_text(self, text: str) -> float:
+    def score_text(self, text: str) -> float | None:
         if self.text_model is None or self.text_tokenizer is None:
-            return 0.5
+            return None
 
         inputs = self.text_tokenizer(
             text, truncation=True, padding=True, max_length=256, return_tensors="pt"
