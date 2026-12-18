@@ -11,7 +11,7 @@ from app.provenance import ProvenanceResult, inspect_provenance
 from app.security import enforce_access_controls
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
-VIDEO_EXTS = {".mp4", ".mov", ".webm", ".avi"}
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 
 
 @asynccontextmanager
@@ -90,9 +90,9 @@ async def analyze_content(
             visual_prob, heatmap_b64 = engine.score_image(key_image, generate_cam=True)
         elif ext in VIDEO_EXTS or (file.content_type or "").startswith("video/"):
             file_kind = "video"
-            visual_prob, frame_timeline, heatmap_b64 = engine.score_video(raw_bytes)
+            visual_prob, frame_timeline, heatmap_b64 = engine.score_video(raw_bytes, suffix=ext or ".mp4")
         else:
-            raise HTTPException(status_code=415, detail="Unsupported file format. Use JPG, PNG, WEBP, or MP4.")
+            raise HTTPException(status_code=415, detail="Unsupported file format. Use JPG, PNG, WEBP, MP4, MOV, WEBM, MKV, or AVI.")
 
     if clean_text is not None:
         text_prob = engine.score_text(clean_text)
@@ -144,7 +144,7 @@ async def analyze_content(
 
     if visual_prob is not None and visual_prob >= 0.65:
         flags.append(
-            "Temporal face-manipulation artifacts across video frames"
+            "Synthetic generation or manipulation artifacts detected across sampled video frames"
             if file_kind == "video"
             else "Synthetic generation or visual manipulation artifacts detected"
         )
