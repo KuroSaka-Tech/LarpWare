@@ -111,10 +111,12 @@ async def analyze_content(
     if provenance is not None and provenance.status == "ai_metadata_detected":
         effective_visual_prob = max(visual_prob if visual_prob is not None else 0.0, 0.90)
 
+    is_short_caption = file_kind is not None and clean_text is not None and len(clean_text.split()) < 20
+
     weighted_signals = []
     if effective_visual_prob is not None:
         weighted_signals.append((effective_visual_prob, 0.45))
-    if text_prob is not None:
+    if text_prob is not None and not is_short_caption:
         weighted_signals.append((text_prob, 0.35))
     if mismatch_prob is not None:
         weighted_signals.append((mismatch_prob, 0.20))
@@ -124,6 +126,8 @@ async def analyze_content(
         raise HTTPException(status_code=503, detail="Text misinformation model is not loaded yet.")
     fake_risk = sum(val * w for val, w in weighted_signals) / total_w
     authenticity_score = int(round((1.0 - fake_risk) * 100))
+    if mismatch_prob is not None and mismatch_prob >= 0.70:
+        authenticity_score = min(authenticity_score, 69)
 
     if authenticity_score >= 70:
         overall_verdict = "Authentic"
@@ -149,7 +153,10 @@ async def analyze_content(
             else "Synthetic generation or visual manipulation artifacts detected"
         )
     if text_prob is not None and text_prob >= 0.65:
-        flags.append("High probability of AI-generated text detected")
+        if is_short_caption:
+            flags.append("Short caption (<20 words): AI-text signal excluded from overall score (low confidence)")
+        else:
+            flags.append("High probability of AI-generated text detected")
     if mismatch_prob is not None and mismatch_prob >= 0.60:
         flags.append("Out-of-context media: visual content diverges from accompanying claim")
 
