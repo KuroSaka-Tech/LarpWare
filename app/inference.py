@@ -58,6 +58,9 @@ class MultimodalEngine:
 
         self.text_model = None
         self.text_tokenizer = None
+        self.text_ai_ids: list[int] = [1]
+        self.text_temp: float = 1.0
+        self.text_max_len: int = 512
 
         self.clip_model = None
         self.clip_processor = None
@@ -97,14 +100,53 @@ class MultimodalEngine:
         else:
             print(f"[Engine] Warning: no vision weights found at {hf_vision_dir} or {settings.vision_weights_path}.")
 
-        if os.path.isdir(settings.text_weights_dir) and os.listdir(settings.text_weights_dir):
-            self.text_tokenizer = AutoTokenizer.from_pretrained(settings.text_weights_dir)
-            self.text_model = AutoModelForSequenceClassification.from_pretrained(
+        hf_text_dir = os.path.join(os.path.dirname(settings.text_weights_dir) or "weights", "text_hf")
+        text_dir = (
+            hf_text_dir
+            if os.path.isdir(hf_text_dir) and os.listdir(hf_text_dir)
+            else (
                 settings.text_weights_dir
+                if os.path.isdir(settings.text_weights_dir) and os.listdir(settings.text_weights_dir)
+                else None
+            )
+        )
+        if text_dir is not None:
+            import json
+            meta = None
+            meta_path = os.path.join(text_dir, "detector-config.json")
+            if os.path.isfile(meta_path):
+                with open(meta_path, encoding="utf-8") as f:
+                    meta = json.load(f)
+
+            self.text_tokenizer = AutoTokenizer.from_pretrained(text_dir, local_files_only=True)
+            self.text_model = AutoModelForSequenceClassification.from_pretrained(
+                text_dir, local_files_only=True
             ).to(self.device).eval()
-            print(f"[Engine] Loaded text weights from {settings.text_weights_dir}")
+
+            id2label = getattr(self.text_model.config, "id2label", {}) or {}
+            if meta and isinstance(meta.get("label_mapping"), dict) and "ai" in meta["label_mapping"]:
+                self.text_ai_ids = [int(meta["label_mapping"]["ai"])]
+            else:
+                ai_ids = [
+                    int(k) for k, v in id2label.items()
+                    if any(t in str(v).lower() for t in ("ai", "fake", "artificial", "generated", "machine", "chatgpt", "bot", "llm"))
+                ]
+                human_ids = [
+                    int(k) for k, v in id2label.items()
+                    if any(t in str(v).lower() for t in ("human", "real", "organic", "authentic"))
+                ]
+                if ai_ids:
+                    self.text_ai_ids = sorted(set(ai_ids))
+                elif human_ids and len(id2label) == 2:
+                    self.text_ai_ids = [i for i in sorted(int(k) for k in id2label) if i not in human_ids]
+                else:
+                    self.text_ai_ids = [1] if len(id2label) > 1 else [0]
+
+            self.text_temp = float(meta["temperature"]) if meta and meta.get("temperature") else 1.0
+            self.text_max_len = min(int(meta["max_length"]), 512) if meta and meta.get("max_length") else 512
+            print(f"[Engine] Loaded text detector from {text_dir} (id2label={id2label}, ai_ids={self.text_ai_ids}, temp={self.text_temp})")
         else:
-            print(f"[Engine] Warning: {settings.text_weights_dir} empty. Text in fallback mode.")
+            print(f"[Engine] Warning: no text weights found at {hf_text_dir} or {settings.text_weights_dir}.")
 
         self.clip_processor = CLIPProcessor.from_pretrained(settings.clip_model_name)
         self.clip_model = CLIPModel.from_pretrained(settings.clip_model_name).to(self.device).eval()
@@ -321,12 +363,21 @@ class MultimodalEngine:
         if self.text_model is None or self.text_tokenizer is None:
             return None
 
+        max_len = getattr(self, "text_max_len", 512)
+        temp = getattr(self, "text_temp", 1.0)
+        ai_ids = getattr(self, "text_ai_ids", [1])
+
         inputs = self.text_tokenizer(
-            text, truncation=True, padding=True, max_length=256, return_tensors="pt"
+            text, truncation=True, padding=True, max_length=max_len, return_tensors="pt"
         ).to(self.device)
-        with torch.no_grad():
-            probs = torch.softmax(self.text_model(**inputs).logits, dim=-1)
-        return round(float(probs[0, 1].item()), 4)
+        with torch.inference_mode():
+            logits = self.text_model(**inputs).logits[0].float() / temp
+            if logits.numel() == 1:
+                p_ai = float(torch.sigmoid(logits[0]).item())
+            else:
+                probs = torch.softmax(logits, dim=-1)
+                p_ai = float(sum(probs[i].item() for i in ai_ids))
+        return round(p_ai, 4)
 
     def score_mismatch(self, image: Image.Image, text: str) -> float:
         if self.clip_model is None or self.clip_processor is None:
