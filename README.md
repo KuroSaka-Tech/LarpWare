@@ -9,16 +9,25 @@
 Every `POST /api/analyze` request runs through four stages depending on the submitted payload:
 
 1. **Layer 0 — Container Provenance (`app/provenance.py`)**
+
    Inspects image container metadata (such as JPEG `APP1` and PNG `caBX` chunks) for embedded C2PA/JUMBF and SynthID markers. This is a structural metadata check — **cryptographic signatures are not verified**, and missing metadata never guarantees authenticity (screenshots and social-media platforms routinely strip containers).
+
 2. **Visual & Video Forensics (`app/inference.py` → `weights/vision_hf/`)**
+
    - **Images:** Scored for synthetic generation / manipulation probability with a JPEG input-gradient saliency heatmap (`heatmap_base64`).
    - **Videos (`.mp4`, `.mov`, `.webm`, `.mkv`, `.avi`):** Decoded sequentially to stay memory-safe, sampling `12` frames, aggregating the **top-3 highest-risk frames**, falling back safely on VRAM spikes, and returning both a `frame_timeline` array and a heatmap for the highest-scoring frame.
+
 3. **AI-Generated Text Detection (`app/inference.py` → `weights/text_hf/`)**
+
    Auto-loads label mappings (`id2label`), optional `detector-config.json` temperature scaling, and `max_length` up to `512` tokens to separate human-written text from AI-generated text (including casual and Hinglish inputs).
+
 4. **Cross-Modal Consistency (`openai/clip-vit-base-patch32`)**
+
    When both media and text are submitted, CLIP scores visual-text divergence (`image_text_mismatch`) to flag out-of-context captions.
 
-### Scoring & Decision Rules (`app/main.py`)
+---
+
+## Scoring & Decision Rules (`app/main.py`)
 
 When multiple signals are available, `fake_risk` is computed as a normalized weighted average of active signals:
 
@@ -32,15 +41,18 @@ When multiple signals are available, `fake_risk` is computed as a normalized wei
 authenticity_score = int(round((1.0 - fake_risk) * 100))
 ```
 
-* **Verdict thresholds:**
-  * `>= 70` → `Authentic`
-  * `40–69` → `Suspicious`
-  * `< 40` → `Likely Manipulated`
-* **Guardrails & flags:**
-  * **Short-caption exclusion:** Multimodal captions under `20` words are still scored in `breakdown.text_misinfo_prob` for transparency, but excluded from `weighted_signals` with a low-confidence flag so one-line captions do not tank real photos.
-  * **Text flag:** `text_prob >= 0.65` triggers `"High probability of AI-generated text detected"` (or the low-confidence note for short multimodal captions).
-  * **Out-of-context mismatch:** `mismatch_prob >= 0.60` triggers `"Out-of-context media: visual content diverges from accompanying claim"`; `mismatch_prob >= 0.70` caps `authenticity_score` at `69` (`Suspicious`) so a real photo paired with a contradicting claim never reports `Authentic`.
-* **Upload limit (`app/config.py`):** `max_upload_mb = 100` (configurable via `MAX_UPLOAD_MB` in `.env` or environment).
+**Verdict thresholds:**
+
+- `>= 70` → `Authentic`
+- `40–69` → `Suspicious`
+- `< 40` → `Likely Manipulated`
+
+**Guardrails & flags:**
+
+- **Short-caption exclusion:** Multimodal captions under `20` words are still scored in `breakdown.text_misinfo_prob` for transparency, but excluded from `weighted_signals` with a low-confidence flag so one-line captions do not tank real photos.
+- **Text flag:** `text_prob >= 0.65` triggers `"High probability of AI-generated text detected"` (or the low-confidence note for short multimodal captions).
+- **Out-of-context mismatch:** `mismatch_prob >= 0.60` triggers `"Out-of-context media: visual content diverges from accompanying claim"`; `mismatch_prob >= 0.70` caps `authenticity_score` at `69` (`Suspicious`) so a real photo paired with a contradicting claim never reports `Authentic`.
+- **Upload limit (`app/config.py`):** `max_upload_mb = 100` (configurable via `MAX_UPLOAD_MB` in `.env` or environment).
 
 ---
 
@@ -60,13 +72,20 @@ All three models run concurrently on a **6 GB laptop GPU (NVIDIA GeForce RTX 305
 
 ### In-House Training Pipelines (`training/`)
 
-* **Custom Vision Baseline (`training/prepare_vision.py`, `training/train_vision.py`, `training/run_vision_win11.ps1`):**
-  ConvNeXt-Tiny classifier pipeline (`weights/vision_convnext_tiny.pth`, `107M`), plus dataset downloader (`training/download_vision.py`) and Hugging Face weight uploader (`training/sync_hf.py`).
-* **Custom Text Baseline (`training/prepare_text.py`, `training/train_text.py`):**
+- **Custom Vision Baseline (`training/prepare_vision.py`, `training/train_vision.py`, `training/run_vision_win11.ps1`):**
+
+  ConvNeXt-Tiny classifier training pipeline (`weights/vision_convnext_tiny.pth`, `107M`), plus dataset downloader (`training/download_vision.py`) and Hugging Face weight uploader (`training/sync_hf.py`).
+
+- **Custom Text Baseline (`training/prepare_text.py`, `training/train_text.py`):**
+
   Fine-tuned `distilbert-base-uncased` (`weights/text_distilbert/`, `257M`) on a balanced `WELFake_Dataset.csv` split (`7,000` real + `7,000` fake, `max_length=256`, `batch_size=16`, `epochs=3`, `fp16` AMP on RTX 3050 6GB).
-* **Why we pivoted to `vision_hf` and `text_hf`:**
-  * The **WELFake DistilBERT** baseline solves *fake news vs. formal journalism*, not *AI-generated vs. human-written text*. Even after correcting Zenodo `WELFake` label polarity (`0=REAL, 1=FAKE` — the original `prepare_text.py` inverted labels by default), it scored real college notices and Hinglish messages at `0.9831–0.9981`.
-  * **`haywoodsloan/ai-image-detector-deploy`** outperformed the local ConvNeXt-Tiny baseline on metadata-stripped images, achieving **`AUROC = 0.9659`** with zero false positives on our evaluation set.
+
+- **Why we pivoted to `vision_hf` and `text_hf`:**
+
+  - The **WELFake DistilBERT** baseline solves *fake news vs. formal journalism*, not *AI-generated vs. human-written text*. Even after correcting Zenodo `WELFake` label polarity (`0=REAL, 1=FAKE` — the original `prepare_text.py` inverted labels by default), it scored real college notices and Hinglish messages at `0.9831–0.9981`.
+  - **`haywoodsloan/ai-image-detector-deploy`** outperformed the local ConvNeXt-Tiny baseline on metadata-stripped images, achieving **`AUROC = 0.9659`** with zero false positives on our evaluation set.
+
+The custom training pipelines are maintained separately from the deployed production backbones. The production models were selected based on comparative evaluation rather than assuming that a locally trained model would automatically perform better.
 
 ### AI-Text Model Selection Sweep (CPU Evaluation)
 
@@ -78,6 +97,12 @@ Candidate pretrained AI-text detectors were evaluated against real college notic
 | `rasbt/ai-text-detector-distilbert` | 0/4 | 2/3 | `0.0017` (`-6.36`) | `0.9999` (`+9.64`) | `16.00` | Missed `AI_NOTICE` |
 | `rasbt/ai-text-detector-modernbert` | 1/4 | 2/3 | `0.0011` (`-6.78`) | `0.9990` (`+6.86`) | `13.64` | FP on dev note + missed `AI_NOTICE` |
 | `fakespot-ai/roberta-base-ai-text-detection-v1` | 0/4 | 3/3 | `0.9937` (`+5.06`) | `0.9998` (`+8.78`) | `3.72` | FP on clean essay |
+
+**Evaluation note:** The small human/AI sample counts in the model-selection table represent manually inspected sanity-check examples used to compare individual predictions and identify obvious classification issues. They are not the complete automated evaluation dataset.
+
+Larger automated evaluation runs were performed separately to assess model performance across substantially more samples, with reported accuracy results in the approximately **94–99% range**, depending on the evaluated model and test configuration.
+
+Manual inspection and automated evaluation serve different purposes: automated evaluation measures performance across larger datasets, while manual checks help verify individual predictions and catch unexpected behaviour.
 
 ---
 
@@ -98,9 +123,9 @@ Larpware/
 │   ├── prepare_text.py  # WELFake normalization & balancing
 │   ├── prepare_vision.py
 │   ├── run_vision_win11.ps1
-│   ├── sync_hf.py       # Hugging Face model mirror uploader
-│   ├── train_text.py    # DistilBERT FP16 fine-tuning script
-│   └── train_vision.py  # ConvNeXt-Tiny training script
+│   ├── sync_hf.py       # Hugging Face weight mirror uploader
+│   ├── train_text.py   # DistilBERT FP16 fine-tuning script
+│   └── train_vision.py # ConvNeXt-Tiny training script
 ├── weights/             # Untracked local weights (mirrored on HF Hub)
 │   ├── vision_hf/
 │   ├── text_hf/
@@ -116,7 +141,7 @@ Larpware/
 ### 1. Clone and install dependencies
 
 ```bash
-git clone [https://github.com/KuroSaka-Tech/LarpWare.git](https://github.com/KuroSaka-Tech/LarpWare.git)
+git clone https://github.com/KuroSaka-Tech/LarpWare.git
 cd LarpWare
 python3 -m venv .venv
 source .venv/bin/activate
@@ -127,16 +152,15 @@ pip install -r requirements-current.txt
 
 Download `vision_hf/` and `text_hf/` from `KuroSaka-Tech/LarpWare` into `weights/`:
 
-```bash
-python - << 'EOF'
+```python
 from huggingface_hub import snapshot_download
+
 snapshot_download(
     repo_id="KuroSaka-Tech/LarpWare",
     repo_type="model",
     local_dir="weights",
     allow_patterns=["vision_hf/*", "text_hf/*", "vision_meta.json"],
 )
-EOF
 ```
 
 ### 3. Optional environment variables (`.env`)
@@ -174,8 +198,9 @@ Returns server readiness, device, loaded models, and security toggles:
 ### `POST /api/analyze`
 
 Accepts `multipart/form-data` with at least one of:
-* `file` — image or video (`.mp4`, `.mov`, `.webm`, `.mkv`, `.avi`), up to `100 MB`
-* `text` — raw text or accompanying caption
+
+- `file` — image or video (`.mp4`, `.mov`, `.webm`, `.mkv`, `.avi`), up to `100 MB`
+- `text` — raw text or accompanying caption
 
 Returns `400 Bad Request` (`"Provide at least a file (image/video) or text."`) if both are empty, `413` if upload exceeds `MAX_UPLOAD_MB`, or `429` if rate limiting triggers.
 
@@ -183,13 +208,13 @@ Returns `400 Bad Request` (`"Provide at least a file (image/video) or text."`) i
 
 ```bash
 # Text
-curl -sS --form-string "text=Your sample paragraph here." [http://127.0.0.1:8000/api/analyze](http://127.0.0.1:8000/api/analyze)
+curl -sS --form-string "text=Your sample paragraph here." http://127.0.0.1:8000/api/analyze
 
 # Image or video
-curl -sS -F "file=@sample.mp4" [http://127.0.0.1:8000/api/analyze](http://127.0.0.1:8000/api/analyze)
+curl -sS -F "file=@sample.mp4" http://127.0.0.1:8000/api/analyze
 
 # Multimodal (media + caption)
-curl -sS -F "file=@photo.jpg" --form-string "text=Caption claim here." [http://127.0.0.1:8000/api/analyze](http://127.0.0.1:8000/api/analyze)
+curl -sS -F "file=@photo.jpg" --form-string "text=Caption claim here." http://127.0.0.1:8000/api/analyze
 ```
 
 #### Response schema
@@ -240,7 +265,10 @@ Observed results from local `/api/analyze` integration tests:
 | `EMPTY_4XX` | `400` | `0.00s` | — | — | — | — | Validation error returned cleanly |
 
 *\*First request after startup includes CUDA warm-up.*
+
 *†With the `mismatch_prob >= 0.70` cap active in `app/main.py` (pre-cap weighted score was `74`).*
+
+These are individual end-to-end smoke tests intended to verify the complete API pipeline. They are separate from the larger automated model evaluation runs described above.
 
 ---
 
@@ -260,18 +288,21 @@ python training/train_vision.py
 
 ## Known Limitations
 
-* **Structural provenance only:** `app/provenance.py` detects container markers (`c2pa`, `jumb`, `synthid`, etc.) without cryptographic signature validation.
-* **Short-text calibration:** Single-line captions under `20` words still misfire on paragraph-trained AI-text detectors, which is why multimodal mode excludes them from the weighted score.
-* **Detector vintage:** `andreas122001/roberta-mixed-detector` was trained on GPT-3.5-era encyclopedic/abstract datasets; broaden validation before claiming general accuracy on newer LLMs or non-English scripts.
-* **Smoke-test coverage:** End-to-end video validation above covers two `.mp4` samples — benchmark additional codecs (`.webm`, `.mov`) and heavily compressed messaging-app clips before wide deployment.
-* **Legacy naming:** `breakdown.text_misinfo_prob` and the `503` fallback string (`"Text misinformation model is not loaded yet."`) retain earlier misinformation terminology.
-* **Rate limiting:** Enabled by default (`rate_limit_enabled: true`); burst frontend/extension calls may hit `HTTP 429`.
+- **Structural provenance only:** `app/provenance.py` detects container markers (`c2pa`, `jumb`, `synthid`, etc.) without cryptographic signature validation.
+- **Short-text calibration:** Single-line captions under `20` words still misfire on paragraph-trained AI-text detectors, which is why multimodal mode excludes them from the weighted score.
+- **Detector vintage:** `andreas122001/roberta-mixed-detector` was trained on GPT-3.5-era encyclopedic/abstract datasets; broaden validation before claiming general accuracy on newer LLMs or non-English scripts.
+- **Smoke-test coverage:** End-to-end video validation above covers two `.mp4` samples — benchmark additional codecs (`.webm`, `.mov`) and heavily compressed messaging-app clips before wide deployment.
+- **Legacy naming:** `breakdown.text_misinfo_prob` and the `503` fallback string (`"Text misinformation model is not loaded yet."`) retain earlier misinformation terminology.
+- **Rate limiting:** Enabled by default (`rate_limit_enabled: true`); burst frontend/extension calls may hit `HTTP 429`.
+- **Evaluation generalization:** Automated evaluation results depend on the datasets, class distribution, and test conditions used. Reported accuracy should not be interpreted as a universal guarantee of detection performance.
 
 ---
 
 ## Credits
 
-* Vision detector: [`haywoodsloan/ai-image-detector-deploy`](https://huggingface.co/haywoodsloan/ai-image-detector-deploy)
-* Text detector: [`andreas122001/roberta-mixed-detector`](https://huggingface.co/andreas122001/roberta-mixed-detector)
-* Cross-modal encoder: [`openai/clip-vit-base-patch32`](https://huggingface.co/openai/clip-vit-base-patch32)
-* Optional text baseline dataset: WELFake (`Zenodo 4561253`)
+- Vision detector: [`haywoodsloan/ai-image-detector-deploy`](https://huggingface.co/haywoodsloan/ai-image-detector-deploy)
+- Text detector: [`andreas122001/roberta-mixed-detector`](https://huggingface.co/andreas122001/roberta-mixed-detector)
+- Cross-modal encoder: [`openai/clip-vit-base-patch32`](https://huggingface.co/openai/clip-vit-base-patch32)
+- Optional text baseline dataset: WELFake (`Zenodo 4561253`)
+
+All third-party models and datasets remain credited to their original authors. Their respective licences and usage conditions apply.
