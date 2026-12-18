@@ -17,6 +17,12 @@ class Settings(BaseSettings):
     clip_model_name: str = "openai/clip-vit-base-patch32"
     max_upload_mb: int = 100
 
+    enable_fact_check: bool = True
+    google_factcheck_api_key: str = ""
+    factcheck_timeout_s: float = 6.0
+    factcheck_min_words: int = 6
+    factcheck_lang: str = ""
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @property
