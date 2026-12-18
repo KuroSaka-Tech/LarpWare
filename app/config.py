@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     vision_weights_path: str = "weights/vision_convnext_tiny.pth"
     text_weights_dir: str = "weights/text_distilbert"
     clip_model_name: str = "openai/clip-vit-base-patch32"
-    max_upload_mb: int = 25
+    max_upload_mb: int = 100
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

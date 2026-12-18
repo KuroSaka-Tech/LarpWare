@@ -133,6 +133,7 @@ class MultimodalEngine:
             pixel_values = inputs["pixel_values"].detach().requires_grad_(True)
             model_inputs = {**inputs, "pixel_values": pixel_values}
             cam_b64: str | None = None
+            oom_hit = False
             try:
                 self.vision_model.zero_grad(set_to_none=True)
                 logits = self.vision_model(**model_inputs).logits[0]
@@ -154,12 +155,31 @@ class MultimodalEngine:
                         sal = (sal - sal.min()) / (sal.max() - sal.min() + 1e-8)
                         orig_bgr = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
                         cam_b64 = _encode_overlay(orig_bgr, sal)
+                except torch.OutOfMemoryError:
+                    cam_b64 = None
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
                 except Exception:
                     cam_b64 = None
 
                 return round(fake_prob, 4), cam_b64
+            except torch.OutOfMemoryError:
+                oom_hit = True
             finally:
+                del model_inputs, pixel_values
                 self.vision_model.zero_grad(set_to_none=True)
+
+            if oom_hit:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                with torch.no_grad():
+                    logits = self.vision_model(**inputs).logits[0]
+                    if logits.numel() == 1:
+                        fake_prob = float(torch.sigmoid(logits[0]).item())
+                    else:
+                        probs = torch.softmax(logits, dim=-1)
+                        fake_prob = float(sum(probs[i].item() for i in self.vision_fake_ids))
+                return round(fake_prob, 4), None
 
         if self.vision_backend == "timm" and self.vision_tf is not None:
             tensor = self.vision_tf(rgb).unsqueeze(0).to(self.device)
@@ -190,36 +210,109 @@ class MultimodalEngine:
 
         return 0.5, None
 
-    def score_video(self, video_bytes: bytes, num_frames: int = 12) -> tuple[float, list[float], str | None]:
-        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=True) as tmp:
+    def score_video(
+        self, video_bytes: bytes, num_frames: int = 12, suffix: str = ".mp4"
+    ) -> tuple[float, list[float], str | None]:
+        ext = suffix if suffix.startswith(".") else f".{suffix}"
+        if ext.lower() not in {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}:
+            ext = ".mp4"
+
+        num_frames = max(1, int(num_frames))
+        max_scan_frames = 3600
+        sampled_pil: list[Image.Image] = []
+
+        def _to_pil(frame: np.ndarray) -> Image.Image:
+            pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            if max(pil_img.size) > 1280:
+                pil_img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+            return pil_img
+
+        with tempfile.NamedTemporaryFile(suffix=ext, delete=True) as tmp:
             tmp.write(video_bytes)
             tmp.flush()
             cap = cv2.VideoCapture(tmp.name)
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            if total_frames <= 0:
+            if not cap.isOpened():
                 cap.release()
                 return 0.5, [], None
 
-            indices = np.linspace(0, max(total_frames - 1, 0), min(num_frames, total_frames), dtype=int)
-            frames: list[Image.Image] = []
-            scores: list[float] = []
+            try:
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                if total_frames > 1500:
+                    target_indices = sorted(
+                        set(
+                            np.linspace(
+                                0,
+                                total_frames - 1,
+                                min(num_frames, total_frames),
+                                dtype=int,
+                            ).tolist()
+                        )
+                    )
+                    for idx in target_indices:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+                        ret, frame = cap.read()
+                        if ret and frame is not None:
+                            sampled_pil.append(_to_pil(frame))
+                elif total_frames > 0:
+                    target_set = set(
+                        np.linspace(
+                            0,
+                            total_frames - 1,
+                            min(num_frames, total_frames),
+                            dtype=int,
+                        ).tolist()
+                    )
+                    max_target = max(target_set)
+                    frame_idx = 0
+                    while frame_idx <= max_target:
+                        if not cap.grab():
+                            break
+                        if frame_idx in target_set:
+                            ret, frame = cap.retrieve()
+                            if ret and frame is not None:
+                                sampled_pil.append(_to_pil(frame))
+                        frame_idx += 1
+                else:
+                    stride = 1
+                    buf: list[Image.Image] = []
+                    frame_idx = 0
+                    while frame_idx < max_scan_frames:
+                        if not cap.grab():
+                            break
+                        if frame_idx % stride == 0:
+                            ret, frame = cap.retrieve()
+                            if ret and frame is not None:
+                                buf.append(_to_pil(frame))
+                                if len(buf) >= num_frames * 2:
+                                    buf = buf[::2]
+                                    stride *= 2
+                        frame_idx += 1
+                    if len(buf) > num_frames:
+                        pick = np.linspace(0, len(buf) - 1, num_frames, dtype=int)
+                        sampled_pil = [buf[int(k)] for k in pick]
+                    else:
+                        sampled_pil = buf
+            finally:
+                cap.release()
 
-            for idx in indices:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
-                ret, frame = cap.read()
-                if not ret:
-                    continue
-                pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                prob, _ = self.score_image(pil_img, generate_cam=False)
-                frames.append(pil_img)
-                scores.append(prob)
-            cap.release()
-
-        if not scores:
+        if not sampled_pil:
             return 0.5, [], None
 
-        worst_idx = int(np.argmax(scores))
-        _, worst_cam = self.score_image(frames[worst_idx], generate_cam=True)
+        scores: list[float] = []
+        worst_score = -1.0
+        worst_frame: Image.Image | None = None
+
+        for pil_img in sampled_pil:
+            prob, _ = self.score_image(pil_img, generate_cam=False)
+            scores.append(prob)
+            if prob > worst_score:
+                worst_score = prob
+                worst_frame = pil_img
+
+        worst_cam = None
+        if worst_frame is not None:
+            _, worst_cam = self.score_image(worst_frame, generate_cam=True)
+
         top_k = sorted(scores, reverse=True)[: min(3, len(scores))]
         agg_prob = round(float(np.mean(top_k)), 4)
         return agg_prob, scores, worst_cam
