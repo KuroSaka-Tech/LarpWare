@@ -7,6 +7,7 @@ from PIL import Image
 from app.config import settings
 from app.database import fetch_recent_logs, init_db, log_analysis
 from app.inference import engine
+from app.provenance import ProvenanceResult, inspect_provenance
 from app.security import enforce_access_controls
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -72,6 +73,7 @@ async def analyze_content(
     frame_timeline: list[float] | None = None
     key_image: Image.Image | None = None
     file_kind: str | None = None
+    provenance: ProvenanceResult | None = None
 
     if file is not None:
         raw_bytes = await file.read()
@@ -83,6 +85,7 @@ async def analyze_content(
 
         if ext in IMAGE_EXTS or (file.content_type or "").startswith("image/"):
             file_kind = "image"
+            provenance = inspect_provenance(raw_bytes)
             key_image = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
             visual_prob, heatmap_b64 = engine.score_image(key_image, generate_cam=True)
         elif ext in VIDEO_EXTS or (file.content_type or "").startswith("video/"):
@@ -104,15 +107,21 @@ async def analyze_content(
     else:
         media_type = "text"
 
+    effective_visual_prob = visual_prob
+    if provenance is not None and provenance.status == "ai_metadata_detected":
+        effective_visual_prob = max(visual_prob if visual_prob is not None else 0.0, 0.90)
+
     weighted_signals = []
-    if visual_prob is not None:
-        weighted_signals.append((visual_prob, 0.45))
+    if effective_visual_prob is not None:
+        weighted_signals.append((effective_visual_prob, 0.45))
     if text_prob is not None:
         weighted_signals.append((text_prob, 0.35))
     if mismatch_prob is not None:
         weighted_signals.append((mismatch_prob, 0.20))
 
     total_w = sum(w for _, w in weighted_signals)
+    if total_w == 0:
+        raise HTTPException(status_code=503, detail="Text misinformation model is not loaded yet.")
     fake_risk = sum(val * w for val, w in weighted_signals) / total_w
     authenticity_score = int(round((1.0 - fake_risk) * 100))
 
@@ -124,6 +133,15 @@ async def analyze_content(
         overall_verdict = "Likely Manipulated"
 
     flags: list[str] = []
+    if provenance is not None and provenance.status == "ai_metadata_detected":
+        marker_str = ", ".join(provenance.markers)
+        flags.append(
+            f"PROVENANCE (unverified metadata): {provenance.detail}"
+            + (f" ({marker_str})" if marker_str else "")
+        )
+    elif provenance is not None and provenance.status == "c2pa_present_unverified":
+        flags.append(f"PROVENANCE (unverified metadata): {provenance.detail}")
+
     if visual_prob is not None and visual_prob >= 0.65:
         flags.append(
             "Temporal face-manipulation artifacts across video frames"
@@ -158,6 +176,7 @@ async def analyze_content(
         "authenticity_score": authenticity_score,
         "breakdown": breakdown,
         "flags": flags,
+        "provenance": provenance.to_dict() if provenance is not None else None,
         "heatmap_base64": heatmap_b64,
         "frame_timeline": frame_timeline,
     }
