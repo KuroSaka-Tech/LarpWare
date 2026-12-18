@@ -1,3 +1,4 @@
+import asyncio
 import io
 import time
 from contextlib import asynccontextmanager
@@ -6,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
 from app.config import settings
 from app.database import fetch_recent_logs, init_db, log_analysis
+from app.factcheck import FactCheckResult, verify_text
 from app.inference import engine
 from app.provenance import ProvenanceResult, inspect_provenance
 from app.security import enforce_access_controls
@@ -45,6 +47,10 @@ async def health():
         "security": {
             "ip_whitelist_enabled": settings.enable_ip_whitelist,
             "rate_limit_enabled": settings.enable_rate_limit,
+        },
+        "fact_check": {
+            "enabled": settings.enable_fact_check,
+            "claim_review_configured": bool(settings.google_factcheck_api_key.strip()),
         },
     }
 
@@ -111,10 +117,12 @@ async def analyze_content(
     if provenance is not None and provenance.status == "ai_metadata_detected":
         effective_visual_prob = max(visual_prob if visual_prob is not None else 0.0, 0.90)
 
+    is_short_caption = file_kind is not None and clean_text is not None and len(clean_text.split()) < 20
+
     weighted_signals = []
     if effective_visual_prob is not None:
         weighted_signals.append((effective_visual_prob, 0.45))
-    if text_prob is not None:
+    if text_prob is not None and not is_short_caption:
         weighted_signals.append((text_prob, 0.35))
     if mismatch_prob is not None:
         weighted_signals.append((mismatch_prob, 0.20))
@@ -122,8 +130,25 @@ async def analyze_content(
     total_w = sum(w for _, w in weighted_signals)
     if total_w == 0:
         raise HTTPException(status_code=503, detail="Text misinformation model is not loaded yet.")
+
+    fact_check: FactCheckResult | None = None
+    if clean_text is not None:
+        fact_check = await asyncio.to_thread(
+            verify_text,
+            clean_text,
+            enabled=settings.enable_fact_check,
+            api_key=settings.google_factcheck_api_key.strip(),
+            timeout_s=settings.factcheck_timeout_s,
+            min_words=settings.factcheck_min_words,
+            language_code=settings.factcheck_lang.strip(),
+        )
+
     fake_risk = sum(val * w for val, w in weighted_signals) / total_w
     authenticity_score = int(round((1.0 - fake_risk) * 100))
+    if mismatch_prob is not None and mismatch_prob >= 0.70:
+        authenticity_score = min(authenticity_score, 69)
+    if fact_check is not None and fact_check.status == "refuted":
+        authenticity_score = min(authenticity_score, 69)
 
     if authenticity_score >= 70:
         overall_verdict = "Authentic"
@@ -149,9 +174,21 @@ async def analyze_content(
             else "Synthetic generation or visual manipulation artifacts detected"
         )
     if text_prob is not None and text_prob >= 0.65:
-        flags.append("High probability of AI-generated text detected")
+        if is_short_caption:
+            flags.append("Short caption (<20 words): AI-text signal excluded from overall score (low confidence)")
+        else:
+            flags.append("High probability of AI-generated text detected")
     if mismatch_prob is not None and mismatch_prob >= 0.60:
         flags.append("Out-of-context media: visual content diverges from accompanying claim")
+    if fact_check is not None and fact_check.status in {"refuted", "disputed"}:
+        pubs = sorted(
+            {s.publisher for c in fact_check.claims for s in c.sources if s.publisher}
+        )
+        pub_str = f" ({', '.join(pubs[:3])})" if pubs else ""
+        if fact_check.status == "refuted":
+            flags.append(f"FACT CHECK: Published review(s) refute this claim{pub_str}")
+        else:
+            flags.append(f"FACT CHECK: Published review(s) rate this claim disputed or missing context{pub_str}")
 
     breakdown = {
         "visual_deepfake_prob": visual_prob,
@@ -177,6 +214,7 @@ async def analyze_content(
         "breakdown": breakdown,
         "flags": flags,
         "provenance": provenance.to_dict() if provenance is not None else None,
+        "fact_check": fact_check.to_dict() if fact_check is not None else None,
         "heatmap_base64": heatmap_b64,
         "frame_timeline": frame_timeline,
     }
